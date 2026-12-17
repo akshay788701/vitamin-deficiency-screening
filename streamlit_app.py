@@ -1,11 +1,14 @@
-"""Streamlit web app supporting Gemini Vision AI (with paste/upload/webcam), Color & Texture, and PyTorch CNN."""
+"""Standalone Streamlit web app for AI Vitamin Deficiency Screening powered by Gemini Vision AI."""
 
 from __future__ import annotations
 
 from datetime import datetime
+import json
+import os
 from pathlib import Path
-import sys
-import cv2
+import re
+from typing import Sequence
+
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -17,21 +20,8 @@ try:
 except ImportError:
     HAS_PASTE_BUTTON = False
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from src.inference.doctor_mapper import DISCLAIMER_TEXT, UserProfile
-from src.inference.gemini_screener import (
-    GeminiScreeningResult,
-    analyze_with_gemini,
-    resolve_gemini_api_key,
-)
-from src.inference.pipeline import ScreeningPipeline, fuse_region_outputs
-from src.preprocessing.color_norm import gray_world_normalize
-from src.preprocessing.segmentation import RegionSegmenter
-
-HISTORY_CSV = REPO_ROOT / "runs" / "screening_history.csv"
+DISCLAIMER_TEXT = "This is a screening aid, not a diagnosis."
+HISTORY_CSV = Path("runs") / "screening_history.csv"
 
 REGION_LABELS = {
     "eye_conjunctiva": "Eye (Lower Conjunctiva)",
@@ -40,62 +30,136 @@ REGION_LABELS = {
     "skin": "Skin",
 }
 
+REGION_GUIDANCE = {
+    "eye_conjunctiva": (
+        "Eye (lower palpebral conjunctiva / ocular surface): Check for conjunctival pallor (iron/anemia, B12, folate), "
+        "Bitot's spots or foamy white/dry conjunctival patches (Vitamin A deficiency), corneal/scleral changes, or "
+        "ocular signs (Vitamin B2/riboflavin). Note if blurry, too dark, or not an eye."
+    ),
+    "tongue": (
+        "Tongue: Check for pale smooth/atrophic tongue (iron deficiency), beefy-red swollen/smooth glossitis "
+        "(Vitamin B12 or folate deficiency), magenta/purplish tongue or angular cheilitis (Vitamin B2/riboflavin, B3/niacin, B6), "
+        "or patchy/coated changes (zinc). Note if the image does not clearly show a tongue."
+    ),
+    "nails": (
+        "Nails (fingernails): Check for pale nail beds or spoon-shaped koilonychia (iron deficiency), "
+        "brittle/splitting/ridged nails or Beau's lines (biotin, zinc), longitudinal dark bands/hyperpigmentation "
+        "(Vitamin B12), or splinter hemorrhages (Vitamin C). Note if nail polish obscures the nail or image is invalid."
+    ),
+    "skin": (
+        "Skin: Check for generalized pallor (iron/anemia), perifollicular hemorrhages/petechiae/bruising (Vitamin C), "
+        "follicular hyperkeratosis / rough bumpy 'toad skin' (Vitamin A), scaly erythematous/perioral/acral dermatitis "
+        "(zinc, biotin, B2/B6), or symmetric photosensitive hyperpigmented rash (niacin/B3). Note if image is invalid."
+    ),
+}
 
-def get_server_gemini_key() -> str | None:
-    """Check Streamlit Secrets first (for deployed web app), then environment variables."""
+
+def get_api_key(explicit_key: str | None = None) -> str | None:
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
     try:
-        for secret_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-            val = st.secrets.get(secret_name, "")
+        for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            val = st.secrets.get(name, "")
             if isinstance(val, str) and val.strip():
                 return val.strip()
     except Exception:
         pass
-    return resolve_gemini_api_key(None)
+    for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    return None
 
 
-def draw_capture_guide_overlay(region: str, width: int = 420, height: int = 220) -> np.ndarray:
-    """Render a region-specific visual guide for photo capture."""
-    canvas = np.full((height, width, 3), 245, dtype=np.uint8)
-    cx, cy = width // 2, height // 2
-
-    if region == "eye_conjunctiva":
-        cv2.ellipse(canvas, (cx, cy - 10), (145, 70), 0, 0, 360, (175, 175, 175), 2)
-        pts = np.array(
-            [
-                [cx - 105, cy + 8],
-                [cx - 45, cy + 25],
-                [cx + 45, cy + 25],
-                [cx + 105, cy + 8],
-                [cx + 85, cy + 50],
-                [cx, cy + 60],
-                [cx - 85, cy + 50],
-            ],
-            dtype=np.int32,
-        )
-        cv2.fillPoly(canvas, [pts], (235, 175, 180))
-        cv2.polylines(canvas, [pts], True, (185, 45, 60), 2)
-        tip = "Align lower inner eyelid here"
-    elif region == "tongue":
-        cv2.ellipse(canvas, (cx, cy), (105, 75), 0, 0, 360, (140, 120, 120), 2)
-        cv2.ellipse(canvas, (cx, cy + 12), (68, 56), 0, 0, 360, (230, 165, 175), -1)
-        cv2.ellipse(canvas, (cx, cy + 12), (68, 56), 0, 0, 360, (185, 55, 75), 2)
-        tip = "Stick tongue out evenly in daylight"
-    elif region == "nails":
-        cv2.rectangle(canvas, (cx - 95, cy - 65), (cx + 95, cy + 75), (225, 200, 185), -1)
-        cv2.ellipse(canvas, (cx, cy - 12), (48, 42), 0, 0, 360, (235, 195, 195), -1)
-        cv2.ellipse(canvas, (cx, cy - 12), (48, 42), 0, 0, 360, (160, 100, 100), 2)
-        tip = "Center clean, unpolished fingernail"
-    else:
-        cv2.rectangle(canvas, (cx - 120, cy - 60), (cx + 120, cy + 60), (222, 188, 166), -1)
-        cv2.rectangle(canvas, (cx - 120, cy - 60), (cx + 120, cy + 60), (140, 110, 90), 2)
-        tip = "Fill frame with well-lit skin area"
-
-    cv2.putText(canvas, tip, (cx - 135, height - 16), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (55, 55, 55), 1, cv2.LINE_AA)
-    cv2.putText(canvas, "Indirect daylight | No flash glare", (cx - 138, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (70, 70, 70), 1, cv2.LINE_AA)
-    return canvas
+def extract_json_object(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    return json.loads(cleaned)
 
 
-def save_progress_entry(region: str, primary_finding: str, top_prob: float, status: str) -> None:
+def analyze_with_gemini(
+    images: Sequence[tuple[str, np.ndarray]],
+    api_key: str,
+    model_name: str,
+    age: int,
+    sex: str,
+    diet: str,
+    symptoms: list[str],
+    severe_or_persistent: bool,
+) -> dict:
+    from google import genai
+    from google.genai import types
+
+    guidance_lines = [
+        f"- {r}: {REGION_GUIDANCE.get(r, '')}"
+        for r, _ in images
+    ]
+
+    profile_lines = [f"Age: {age}"]
+    if sex != "unspecified":
+        profile_lines.append(f"Sex: {sex}")
+    if diet != "unspecified":
+        profile_lines.append(f"Diet: {diet}")
+    if symptoms:
+        profile_lines.append(f"Reported symptoms: {', '.join(symptoms)}")
+    if severe_or_persistent:
+        profile_lines.append("User marked symptoms as severe or persistent.")
+
+    prompt = f"""You are a medical-screening visual assistant (not a diagnostic tool).
+Analyze the attached body-part image(s) for visible signs associated with vitamin or mineral deficiencies.
+
+Target region(s) and visual signs to evaluate:
+{chr(10).join(guidance_lines)}
+
+User context:
+{chr(10).join(profile_lines)}
+
+Instructions:
+1. First verify whether each photo clearly shows the stated body region. If blurry, too dark/glare-heavy, or unrelated, set status to "out_of_scope" and explain what to retake.
+2. Otherwise, evaluate visible signs across ALL relevant vitamin/mineral deficiencies (such as Iron / Anemia, Vitamin A, Vitamin B12, Folate, Vitamin B2/B3/B6, Vitamin C, Vitamin D, Zinc, Biotin) or determine if the photo appears "normal" (no visible signs detected).
+3. Recommend specific confirmatory blood tests (e.g., CBC / Hemoglobin, Serum Ferritin, Iron/TIBC, Serum Vitamin B12, Serum Folate, Serum Retinol (Vitamin A), RBP, Serum Zinc, Vitamin C, 25-OH Vitamin D, etc. — tailored to the suspected deficiencies).
+4. Recommend the most appropriate primary doctor/specialist (e.g., Ophthalmologist, Dermatologist, General Physician, Hematologist, Dentist, Neurologist) and any secondary specialists, plus an urgency_note if red-flag signs or severe symptoms are present.
+5. Never claim a definitive diagnosis; frame findings as visible screening signs that require blood test confirmation.
+
+Return ONLY a valid JSON object with this exact structure:
+{{
+  "status": "likely | possible | uncertain | normal | out_of_scope",
+  "primary_deficiency": "Short clear title, e.g. 'Vitamin A Deficiency', 'Iron Deficiency / Anemia', 'Normal (No Visible Signs)', or 'Retake Photo'",
+  "suspected_deficiencies": ["list of any suspected deficiencies, empty if normal"],
+  "confidence_percent": 0 to 100 number,
+  "visual_observations": ["2 to 4 concise bullet strings describing what is visible in the photo"],
+  "summary_message": "1 to 2 clear sentences summarizing the screening result and advising blood test confirmation if flagged",
+  "recommended_blood_tests": ["specific blood tests to confirm"],
+  "primary_doctor": "Primary specialist to consult (or 'No specialist visit needed' if normal with no symptoms)",
+  "secondary_specialists": ["optional secondary specialists"],
+  "urgency_note": "empty string unless prompt/urgent care is warranted",
+  "doctor_rationale": ["1 to 3 short sentences explaining why these specialists and tests are recommended"]
+}}"""
+
+    contents: list = [prompt]
+    for reg_key, img_rgb in images:
+        contents.append(f"Image for region: {reg_key}")
+        contents.append(Image.fromarray(img_rgb.astype(np.uint8)))
+
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model=model_name,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            temperature=0.2,
+            response_mime_type="application/json",
+        ),
+    )
+
+    raw_text = response.text or ""
+    if not raw_text.strip():
+        raise RuntimeError("Gemini returned an empty response. Please try again.")
+    return extract_json_object(raw_text)
+
+
+def save_progress_entry(region: str, primary_finding: str, conf_pct: float, status: str) -> None:
     HISTORY_CSV.parent.mkdir(parents=True, exist_ok=True)
     row = pd.DataFrame(
         [
@@ -103,7 +167,7 @@ def save_progress_entry(region: str, primary_finding: str, top_prob: float, stat
                 "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
                 "region": region,
                 "primary_finding": primary_finding,
-                "top_probability": round(top_prob, 4),
+                "confidence_percent": round(float(conf_pct), 1),
                 "status": status,
             }
         ]
@@ -115,97 +179,63 @@ def save_progress_entry(region: str, primary_finding: str, top_prob: float, stat
         row.to_csv(HISTORY_CSV, index=False)
 
 
-def _display_result(decision, doctor, region_key: str) -> None:
+def display_result(data: dict, region_key: str, model_name: str) -> None:
+    status = str(data.get("status", "uncertain")).strip().lower()
+    primary = str(data.get("primary_deficiency", "Undetermined"))
+    conf = float(data.get("confidence_percent", 0.0))
+    summary = str(data.get("summary_message", ""))
+    suspected = [str(x) for x in data.get("suspected_deficiencies", [])]
+    observations = [str(x) for x in data.get("visual_observations", [])]
+    tests = [str(x) for x in data.get("recommended_blood_tests", [])]
+    primary_doc = str(data.get("primary_doctor", "General Physician"))
+    secondary_docs = [str(x) for x in data.get("secondary_specialists", [])]
+    urgency = str(data.get("urgency_note", "") or "")
+    rationale = [str(x) for x in data.get("doctor_rationale", [])]
+
     m1, m2, m3 = st.columns(3)
-    m1.metric("Primary Output", decision.primary_finding.replace("_", " ").title())
-    m2.metric("Calibrated Confidence", f"{decision.confidence * 100:.1f}%")
-    m3.metric("MC Uncertainty (std)", f"±{decision.uncertainty_std * 100:.1f}%")
+    m1.metric("Primary Finding", primary)
+    m2.metric("Screening Confidence", f"{conf:.0f}%")
+    m3.metric("Model", model_name)
 
-    if decision.status in {"likely", "possible"}:
-        st.warning(decision.message)
-    elif decision.status == "normal":
-        st.success(decision.message)
+    if status in {"likely", "possible"}:
+        st.warning(summary)
+    elif status == "normal":
+        st.success(summary)
+    elif status == "out_of_scope":
+        st.error(summary)
     else:
-        st.info(decision.message)
+        st.info(summary)
 
-    rec_col, test_col = st.columns(2)
-    with rec_col:
+    if suspected:
+        st.write("**Possible deficiencies flagged:** " + ", ".join(suspected))
+
+    if observations:
+        st.subheader("Visible Signs Observed")
+        for obs in observations:
+            st.write(f"- {obs}")
+
+    col_doc, col_test = st.columns(2)
+    with col_doc:
         st.subheader("Doctor to Consult")
-        st.write(f"**Primary:** {doctor.primary_doctor}")
-        if doctor.secondary_specialists:
-            st.write("**Also consider:** " + ", ".join(doctor.secondary_specialists))
-        if doctor.urgency_note:
-            st.error(doctor.urgency_note)
-        for note in doctor.rationale:
+        st.write(f"**Primary:** {primary_doc}")
+        if secondary_docs:
+            st.write("**Also consider:** " + ", ".join(secondary_docs))
+        if urgency:
+            st.error(urgency)
+        for note in rationale:
             st.write(f"- {note}")
 
-    with test_col:
+    with col_test:
         st.subheader("Recommended Blood Tests")
-        if decision.blood_tests:
-            for test in decision.blood_tests:
+        if tests:
+            for test in tests:
                 st.write(f"- {test}")
         else:
             st.write("- Routine CBC / nutritional panel only if symptoms are present.")
 
     if st.button("Save to Progress Log", key=f"save_{region_key}"):
-        top_def_prob = max(
-            decision.probabilities.get(k, 0.0)
-            for k in ("iron", "b12", "folate", "zinc_biotin", "vitamin_a")
-        )
-        save_progress_entry(region_key, decision.primary_finding, top_def_prob, decision.status)
-        st.success("Saved screening entry to local progress tracker.")
-
-
-def _display_gemini_result(res: GeminiScreeningResult, region_key: str) -> None:
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Primary Finding", res.primary_deficiency)
-    m2.metric("Screening Confidence", f"{res.confidence_percent:.0f}%")
-    m3.metric("Engine", res.model_used)
-
-    if res.status in {"likely", "possible"}:
-        st.warning(res.summary_message)
-    elif res.status == "normal":
-        st.success(res.summary_message)
-    elif res.status == "out_of_scope":
-        st.error(res.summary_message)
-    else:
-        st.info(res.summary_message)
-
-    if res.suspected_deficiencies:
-        st.write("**Possible deficiencies flagged:** " + ", ".join(res.suspected_deficiencies))
-
-    if res.visual_observations:
-        st.subheader("Visible Signs Observed")
-        for obs in res.visual_observations:
-            st.write(f"- {obs}")
-
-    rec_col, test_col = st.columns(2)
-    with rec_col:
-        st.subheader("Doctor to Consult")
-        st.write(f"**Primary:** {res.primary_doctor}")
-        if res.secondary_specialists:
-            st.write("**Also consider:** " + ", ".join(res.secondary_specialists))
-        if res.urgency_note:
-            st.error(res.urgency_note)
-        for note in res.doctor_rationale:
-            st.write(f"- {note}")
-
-    with test_col:
-        st.subheader("Recommended Blood Tests")
-        if res.recommended_blood_tests:
-            for test in res.recommended_blood_tests:
-                st.write(f"- {test}")
-        else:
-            st.write("- Routine CBC / nutritional panel only if symptoms are present.")
-
-    if st.button("Save to Progress Log", key=f"save_gem_{region_key}"):
-        save_progress_entry(
-            region_key,
-            res.primary_deficiency,
-            round(res.confidence_percent / 100.0, 4),
-            res.status,
-        )
-        st.success("Saved screening entry to local progress tracker.")
+        save_progress_entry(region_key, primary, conf, status)
+        st.success("Saved screening entry to progress tracker.")
 
 
 def main() -> None:
@@ -213,7 +243,7 @@ def main() -> None:
     st.title("AI Vitamin Deficiency Screening (Eye, Tongue, Nails & Skin)")
     st.warning(f"**Medical Disclaimer:** {DISCLAIMER_TEXT}")
 
-    server_key = get_server_gemini_key()
+    server_key = get_api_key(None)
 
     with st.sidebar:
         st.header("Screening Mode")
@@ -228,241 +258,142 @@ def main() -> None:
             ],
         )
 
-        st.header("Screening Engine")
-        engine_mode = st.radio(
-            "Select engine",
-            [
-                "Gemini Vision AI (All Vitamin Deficiencies)",
-                "Color & Texture Screening (Offline Demo)",
-                "Trained PyTorch CNN (.pt checkpoint)",
-            ],
-        )
-        use_gemini = engine_mode.startswith("Gemini")
-        use_cnn = engine_mode.startswith("Trained")
-
-        gemini_key_input = ""
-        gemini_model = "gemini-2.5-flash"
-        if use_gemini:
-            if server_key:
-                st.success("Gemini AI Connected (Ready to screen)")
-            else:
-                gemini_key_input = st.text_input(
-                    "Gemini API Key",
-                    type="password",
-                    placeholder="Paste your AIza... key here",
-                    help="Get a free API key from Google AI Studio (aistudio.google.com/apikey) or set GEMINI_API_KEY.",
-                )
-                st.caption("Need a key? Create one at [Google AI Studio](https://aistudio.google.com/apikey).")
-            gemini_model = st.selectbox(
-                "Gemini model",
-                ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro"],
-            )
-        elif use_cnn:
-            ckpt_path = st.text_input("Checkpoint path", value="runs/baseline/mobilenetv2_100_best.pt")
-            cal_path = st.text_input("Calibration JSON", value="runs/baseline/mobilenetv2_100_calibration.json")
-            thr_path = st.text_input("Thresholds JSON", value="runs/baseline/mobilenetv2_100_thresholds.json")
+        st.header("Gemini AI Engine")
+        key_input = ""
+        if server_key:
+            st.success("Gemini AI Connected (Ready to screen)")
         else:
-            ckpt_path = ""
-            cal_path = ""
-            thr_path = ""
+            key_input = st.text_input(
+                "Gemini API Key",
+                type="password",
+                placeholder="Paste your AIza... key here",
+                help="Get a free API key from Google AI Studio (aistudio.google.com/apikey).",
+            )
+            st.caption("Need a key? Create one at [Google AI Studio](https://aistudio.google.com/apikey).")
+
+        model_name = st.selectbox(
+            "Gemini model",
+            ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-pro"],
+        )
 
         st.header("Optional User Profile")
         age = st.number_input("Age", min_value=1, max_value=110, value=28)
         sex = st.selectbox("Sex", ["unspecified", "female", "male", "other"])
         diet = st.selectbox("Diet", ["unspecified", "omnivore", "vegetarian", "vegan"])
-        symptom_options = {
-            "Severe fatigue": "severe_fatigue",
-            "Dizziness / lightheadedness": "dizziness",
-            "Shortness of breath": "shortness_of_breath",
-            "Eye redness / pain / vision changes": "eye_redness",
-            "Numbness or tingling": "numbness",
-            "Sore tongue / mouth ulcers": "glossitis",
-            "Brittle nails or hair loss": "brittle_nails",
-        }
-        chosen_labels = st.multiselect("Current symptoms (optional)", list(symptom_options))
+        symptoms = st.multiselect(
+            "Current symptoms (optional)",
+            [
+                "Severe fatigue",
+                "Dizziness / lightheadedness",
+                "Shortness of breath",
+                "Eye redness / pain / vision changes",
+                "Numbness or tingling",
+                "Sore tongue / mouth ulcers",
+                "Brittle nails or hair loss",
+            ],
+        )
         severe_or_persistent = st.checkbox("Symptoms are severe or persistent")
 
     label_to_key = {v: k for k, v in REGION_LABELS.items()}
+    api_key = server_key or get_api_key(key_input)
 
     if mode != "Multi-Region Fusion (Upload 2–4 regions)":
         reg_key = label_to_key[mode]
-        col_guide, col_input = st.columns([1, 1.3])
-        with col_guide:
-            st.subheader("Guided Capture Overlay")
-            st.image(draw_capture_guide_overlay(reg_key), width="stretch")
+        st.subheader(f"Paste or Upload {mode} Photo")
+        st.caption("Use indirect daylight and avoid flash glare for the best screening result.")
 
-        with col_input:
-            st.subheader(f"Upload or Paste {mode} Photo")
-            input_choices = ["Upload photo", "Use webcam"]
-            if HAS_PASTE_BUTTON:
-                input_choices.insert(1, "Paste from clipboard")
-            source = st.radio("Input method", input_choices, horizontal=True)
+        input_choices = ["Upload photo", "Use webcam"]
+        if HAS_PASTE_BUTTON:
+            input_choices.insert(0, "Paste from clipboard")
+        source = st.radio("Input method", input_choices, horizontal=True)
 
-            pil_input: Image.Image | None = None
-            if source == "Upload photo":
-                uploaded = st.file_uploader(
-                    f"Drag & drop or browse {mode} image (JPG/PNG)",
-                    type=["jpg", "jpeg", "png"],
-                )
-                if uploaded is not None:
-                    pil_input = Image.open(uploaded).convert("RGB")
-            elif source == "Paste from clipboard" and HAS_PASTE_BUTTON:
-                st.caption("Copy any image (Ctrl+C or right-click → Copy image), then click below:")
-                paste_res = paste_image_button(
-                    label=f"Paste {mode} Image",
-                    key=f"paste_{reg_key}",
-                )
-                if paste_res.image_data is not None:
-                    pil_input = paste_res.image_data.convert("RGB")
-            else:
-                cam = st.camera_input(f"Capture {mode} photo")
-                if cam is not None:
-                    pil_input = Image.open(cam).convert("RGB")
+        pil_input: Image.Image | None = None
+        if source == "Paste from clipboard" and HAS_PASTE_BUTTON:
+            st.caption("Copy any image (Ctrl+C or right-click → Copy image), then click the button below:")
+            paste_res = paste_image_button(label=f"Paste {mode} Image", key=f"paste_{reg_key}")
+            if paste_res.image_data is not None:
+                pil_input = paste_res.image_data.convert("RGB")
+        elif source == "Upload photo":
+            uploaded = st.file_uploader(
+                f"Drag & drop or browse {mode} image (JPG/PNG)",
+                type=["jpg", "jpeg", "png"],
+            )
+            if uploaded is not None:
+                pil_input = Image.open(uploaded).convert("RGB")
+        else:
+            cam = st.camera_input(f"Capture {mode} photo")
+            if cam is not None:
+                pil_input = Image.open(cam).convert("RGB")
 
         if pil_input is not None:
             image_rgb = np.array(pil_input)
-            profile = UserProfile(
-                age=int(age),
-                sex=None if sex == "unspecified" else sex,
-                diet=None if diet == "unspecified" else diet,
-                region=reg_key,
-                symptoms=[symptom_options[k] for k in chosen_labels],
-                severe_or_persistent=severe_or_persistent,
-            )
+            st.image(image_rgb, caption=f"{mode} Photo", width=360)
 
-            if use_gemini:
-                api_key = server_key or resolve_gemini_api_key(gemini_key_input)
-                if not api_key:
-                    st.warning(
-                        "Please paste your **Gemini API Key** in the left sidebar (or add `GEMINI_API_KEY` in Streamlit Secrets) "
-                        "to analyze the photo with Gemini."
-                    )
-                    return
-
-                norm_rgb = gray_world_normalize(image_rgb)
-                roi_crop = RegionSegmenter(region=reg_key, backend="heuristic_hsv").segment(norm_rgb).crop_rgb
-
-                st.subheader("Gemini Screening Result")
-                c1, c2 = st.columns(2)
-                c1.image(image_rgb, caption="Original Photo", width="stretch")
-                c2.image(roi_crop, caption="Gray-World Normalized Region", width="stretch")
-
-                try:
-                    with st.spinner("Sending photo to Gemini for vitamin deficiency screening..."):
-                        gem_res = analyze_with_gemini(
-                            images=[(reg_key, image_rgb)],
-                            api_key=api_key,
-                            profile=profile,
-                            model_name=gemini_model,
-                        )
-                    _display_gemini_result(gem_res, reg_key)
-                except Exception as exc:
-                    st.error(f"Gemini screening failed: {exc}")
-                return
-
-            pipeline = ScreeningPipeline(
-                region=reg_key,
-                checkpoint_path=ckpt_path if (use_cnn and Path(ckpt_path).exists()) else None,
-                calibration_path=cal_path if Path(cal_path).exists() else None,
-                thresholds_path=thr_path if Path(thr_path).exists() else None,
-            )
-            result = pipeline.predict(image_rgb, profile=profile)
-
-            st.subheader("Screening Result")
-            if not result.quality.passed:
-                st.error(result.quality.message)
-                st.json(result.quality.metrics)
-                return
-
-            if result.used_demo_fallback:
-                st.info(
-                    "Running built-in colorimetric demo mode (no trained `.pt` checkpoint loaded). "
-                    "Switch to Gemini Vision AI in the sidebar for full multi-deficiency screening."
+            if not api_key:
+                st.warning(
+                    "Please add `GEMINI_API_KEY` in Streamlit Secrets (or paste it in the left sidebar) to analyze this photo."
                 )
+                return
 
-            c1, c2, c3 = st.columns(3)
-            c1.image(image_rgb, caption="Original Photo", width="stretch")
-            c2.image(result.roi_crop_rgb, caption="Gray-World Normalized ROI", width="stretch")
-            c3.image(result.gradcam_overlay_rgb, caption="Saliency / Grad-CAM Heatmap", width="stretch")
-
-            _display_result(result.decision, result.doctor, reg_key)
+            try:
+                with st.spinner("Analyzing photo with Gemini Vision AI..."):
+                    result = analyze_with_gemini(
+                        images=[(reg_key, image_rgb)],
+                        api_key=api_key,
+                        model_name=model_name,
+                        age=int(age),
+                        sex=sex,
+                        diet=diet,
+                        symptoms=symptoms,
+                        severe_or_persistent=severe_or_persistent,
+                    )
+                st.subheader("Screening Result")
+                display_result(result, reg_key, model_name)
+            except Exception as exc:
+                st.error(f"Gemini screening failed: {exc}")
     else:
         st.subheader("Upload Photos for Any Combination of Regions")
         cols = st.columns(2)
         uploads = {}
         for idx, (reg_key, reg_label) in enumerate(REGION_LABELS.items()):
             with cols[idx % 2]:
-                st.image(draw_capture_guide_overlay(reg_key), caption=reg_label, width="stretch")
                 uploads[reg_key] = st.file_uploader(
                     f"{reg_label} (optional)", type=["jpg", "jpeg", "png"], key=f"up_{reg_key}"
                 )
 
         if any(v is not None for v in uploads.values()):
-            profile = UserProfile(
-                age=int(age),
-                sex=None if sex == "unspecified" else sex,
-                diet=None if diet == "unspecified" else diet,
-                region="multi_region",
-                symptoms=[symptom_options[k] for k in chosen_labels],
-                severe_or_persistent=severe_or_persistent,
-            )
-
-            if use_gemini:
-                api_key = server_key or resolve_gemini_api_key(gemini_key_input)
-                if not api_key:
-                    st.warning(
-                        "Please paste your **Gemini API Key** in the left sidebar (or add `GEMINI_API_KEY` in Streamlit Secrets) "
-                        "to analyze these photos with Gemini."
-                    )
-                    return
-
-                gem_images = [
-                    (reg_key, np.array(Image.open(up_file).convert("RGB")))
-                    for reg_key, up_file in uploads.items()
-                    if up_file is not None
-                ]
-                try:
-                    with st.spinner(f"Sending {len(gem_images)} photo(s) to Gemini for combined screening..."):
-                        gem_res = analyze_with_gemini(
-                            images=gem_images,
-                            api_key=api_key,
-                            profile=profile,
-                            model_name=gemini_model,
-                        )
-                    st.subheader(f"Gemini Multi-Region Result ({len(gem_images)} regions)")
-                    _display_gemini_result(gem_res, "multi_region")
-                except Exception as exc:
-                    st.error(f"Gemini multi-region screening failed: {exc}")
+            if not api_key:
+                st.warning(
+                    "Please add `GEMINI_API_KEY` in Streamlit Secrets (or paste it in the left sidebar) to analyze these photos."
+                )
                 return
 
-            region_outputs = {}
-            for reg_key, up_file in uploads.items():
-                if up_file is None:
-                    continue
-                img_rgb = np.array(Image.open(up_file).convert("RGB"))
-                pipe = ScreeningPipeline(
-                    region=reg_key,
-                    checkpoint_path=ckpt_path if (use_cnn and Path(ckpt_path).exists()) else None,
-                    calibration_path=cal_path if Path(cal_path).exists() else None,
-                    thresholds_path=thr_path if Path(thr_path).exists() else None,
-                )
-                out = pipe.predict(img_rgb)
-                if not out.quality.passed:
-                    st.warning(f"**{REGION_LABELS[reg_key]}:** {out.quality.message}")
-                else:
-                    region_outputs[reg_key] = out
-
-            if region_outputs:
-                fused_decision, fused_doctor = fuse_region_outputs(region_outputs, profile=profile)
-                st.subheader(f"Fused Multi-Region Result ({len(region_outputs)} regions)")
-                _display_result(fused_decision, fused_doctor, "multi_region")
+            gem_images = [
+                (reg_key, np.array(Image.open(up_file).convert("RGB")))
+                for reg_key, up_file in uploads.items()
+                if up_file is not None
+            ]
+            try:
+                with st.spinner(f"Analyzing {len(gem_images)} photo(s) together with Gemini Vision AI..."):
+                    result = analyze_with_gemini(
+                        images=gem_images,
+                        api_key=api_key,
+                        model_name=model_name,
+                        age=int(age),
+                        sex=sex,
+                        diet=diet,
+                        symptoms=symptoms,
+                        severe_or_persistent=severe_or_persistent,
+                    )
+                st.subheader(f"Combined Screening Result ({len(gem_images)} regions)")
+                display_result(result, "multi_region", model_name)
+            except Exception as exc:
+                st.error(f"Gemini multi-region screening failed: {exc}")
 
     st.caption(f"Reminder: {DISCLAIMER_TEXT}")
     if HISTORY_CSV.exists():
         st.subheader("Progress Tracking Over Time")
         hist = pd.read_csv(HISTORY_CSV)
-        col_name = "top_probability" if "top_probability" in hist.columns else "iron_probability"
-        st.line_chart(hist.set_index("timestamp")[col_name])
         st.dataframe(hist.tail(10), width="stretch")
 
 
