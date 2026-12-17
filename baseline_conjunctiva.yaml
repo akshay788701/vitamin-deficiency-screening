@@ -1,0 +1,65 @@
+# Baseline configuration: Conjunctival Pallor for Anemia (Iron Deficiency)
+project:
+  name: vitamin_deficiency_screening
+  phase: baseline_conjunctiva
+  active_region: eye_conjunctiva
+  seed: 42
+
+labels:
+  # Multi-label sigmoid heads (all 6 present so Phase 2 regions plug in cleanly)
+  classes:
+    - iron
+    - b12
+    - folate
+    - zinc_biotin
+    - normal
+    - out_of_scope
+  active_baseline_classes:
+    - iron
+    - normal
+    - out_of_scope
+
+data:
+  image_size: 224
+  batch_size: 16
+  num_workers: 2
+  val_split: 0.2
+  test_split: 0.15
+  use_gray_world_norm: true
+  use_segmentation_crop: true
+  segmentation_backend: heuristic_hsv  # options: heuristic_hsv, unet
+
+quality_check:
+  min_laplacian_var: 35.0
+  min_brightness: 45.0
+  max_brightness: 220.0
+  min_resolution: 120
+  min_conjunctiva_redness_ratio: 0.03
+
+model:
+  backbone: mobilenetv2_100  # options: mobilenetv2_100, resnet50, efficientnet_b0
+  pretrained: true
+  dropout_rate: 0.3
+  embedding_dim: 256
+  mc_dropout_passes: 15
+
+training:
+  epochs: 20
+  learning_rate: 3.0e-4
+  weight_decay: 1.0e-4
+  freeze_backbone_epochs: 3
+  early_stopping_patience: 5
+  target_sensitivity: 0.90
+
+thresholds:
+  high_confidence: 0.80
+  medium_confidence: 0.50
+
+blood_test_cutoffs:
+  # Clinical reference cutoffs used to derive ground-truth labels from lab CSVs
+  hemoglobin_g_dl_female: 12.0
+  hemoglobin_g_dl_male: 13.0
+  ferritin_ng_ml: 30.0
+  b12_pg_ml: 200.0
+  folate_ng_ml: 3.0
+  zinc_ug_dl: 70.0
